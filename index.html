@@ -367,7 +367,8 @@ function newG(scene){
 }
 let G = newG('title');
 let godMode = false;   // 테스트용 무적 모드
-const god = () => godMode && !G.endless;   // 랭킹·멀티·리플레이에서는 무적 모드가 적용되지 않음
+// 무적 판정. 랭킹·멀티·리플레이 판은 입력 기록과 같이 남는 G.godOn을 사용 (켜고 끈 시점까지 기록되어 리플레이도 똑같이 재생됨)
+const god = () => G.endless ? !!G.godOn : godMode;
 
 /* ---------- 유틸 ---------- */
 /* 게임플레이 난수: 시드 기반(mulberry32). 패턴 위치, 패턴 선택, 행동 칸처럼 결과에 영향을 주는 값은 반드시 이쪽을 사용 */
@@ -376,6 +377,14 @@ function seedRng(s){ rngState = (s >>> 0) || 1; }
 function grand(){ let t = rngState = (rngState + 0x6D2B79F5) | 0; t = Math.imul(t ^ t >>> 15, t | 1); t ^= t + Math.imul(t ^ t >>> 7, t | 61); return ((t ^ t >>> 14) >>> 0) / 4294967296; }
 function mixSeed(a, b){ let h = (a ^ Math.imul(b + 0x9E3779B9, 0x85EBCA6B)) >>> 0; h = Math.imul(h ^ h >>> 16, 0x7FEB352D); h = Math.imul(h ^ h >>> 15, 0x846CA68B); return (h ^ h >>> 16) >>> 0; }
 /* 연출용 난수: 파티클, 흔들림, 효과음처럼 결과에 영향이 없는 값. 프레임 수에 따라 호출 횟수가 달라지므로 게임플레이 난수와 섞으면 안 됨 */
+/* 난수 흐름 나누기 (멀티에서 같은 시드면 같은 패턴이 나오도록)
+   - 주 흐름: 패턴 종류와 배치. 깨트리기 이후에는 패턴마다 시드를 다시 정함
+   - 행동 칸 흐름(aux): 행동 칸·회복 칸의 간격과 위치. 뜨는 시점이 플레이어마다 달라서 주 흐름과 섞으면 이후 패턴이 어긋남
+   - 격리(isolated): 플레이어 위치에 따라 다시 뽑는 횟수가 달라지는 계산. 주 흐름에서는 한 번만 뽑아 시작값으로 사용 */
+let auxState = 1;
+function seedAux(s){ auxState = (s >>> 0) || 1; }
+function aux(fn){ const saved = rngState; rngState = auxState; try{ return fn(); } finally { auxState = rngState; rngState = saved; } }
+function isolated(fn){ const s = (grand()*4294967296) >>> 0, saved = rngState; rngState = s || 1; try{ return fn(); } finally { rngState = saved; } }
 const vrand = () => Math.random();
 const vrnd = (a,b) => a + vrand()*(b-a);
 const rnd = (a,b) => a + grand()*(b-a);
@@ -997,7 +1006,8 @@ function pickSide(){
   G.lastSide = s; return s;
 }
 // 분필 궤적이 이미 보이는/날아가는 분필 궤적과 겹치지 않는 시작점 고르기
-function chalkOrigin(){
+function chalkOrigin(){ return isolated(chalkOriginPick); }   // 플레이어 위치·기존 궤적에 따라 다시 뽑는 횟수가 달라서 격리
+function chalkOriginPick(){
   const lines = G.haz.filter(h => h.isChalk && !h.dead);
   let best = null, bestScore = -1;
   for(let tries=0; tries<40; tries++){
@@ -1131,7 +1141,8 @@ async function healWindow(){
   while(tk === token && G.pickups.some(p => p.kind === 'heal' && !p.used && p.t < p.life)) await nextTick();
   if(tk !== token) await new Promise(() => {});    // 게임오버/재시작 시 이전 흐름은 멈춤
 }
-function spawnHeal(){
+function spawnHeal(){ aux(spawnHealAt); }
+function spawnHealAt(){
   let x, y, n = 0;
   const ib = innerBounds(35);
   do{ const a = grand()*Math.PI*2, d = rnd(110, 220); x = G.p.x + Math.cos(a)*d; y = G.p.y + Math.sin(a)*d; }
@@ -1226,10 +1237,12 @@ const PB = {
     let best = 0; for(let a=0; a<Math.PI*2; a+=0.05) best = Math.max(best, rayLen(a));
     const need = Math.min(220, best*0.7);
     const okA = a => rayLen(a) >= need;
-    let g = 0, tries = 0; do{ g = grand()*Math.PI*2; } while(!okA(g) && ++tries < 200);
-    const rings = [0, 1, 2].map(i => {
-      if(i){ let ng, k = 0; do{ ng = g + rnd(-0.6, 0.6); } while(!okA(ng) && ++k < 60); if(okA(ng)) g = ng; }
-      return {gap:g};
+    const rings = isolated(() => {   // 플레이어 위치에 따라 다시 뽑는 횟수가 달라서 격리
+      let g = 0, tries = 0; do{ g = grand()*Math.PI*2; } while(!okA(g) && ++tries < 200);
+      return [0, 1, 2].map(i => {
+        if(i){ let ng, k = 0; do{ ng = g + rnd(-0.6, 0.6); } while(!okA(ng) && ++k < 60); if(okA(ng)) g = ng; }
+        return {gap:g};
+      });
     });
     addHaz(ShockHaz({x:ox, y:oy, warn:0.7, dmg:D.bomb, rings}));   // 고리마다 사전경고 0.7초
     tail(); await ww(2.1);
@@ -1292,6 +1305,7 @@ async function postBreak(){
     if(!cross) pool.push('cross');
     else pool = pool.filter(x => x !== 'ruler' && x !== 'shock');   // 가르기 위에선 중앙/틈이 막힐 수 있는 패턴 제외
     let k = grand() < 1/3 ? 'purple' : pickNot(pool, last);   // 보랏빛 참격 1/3 확률
+    const redRoll = grand();                                  // 붉은 패턴 판정용. 행동 칸 유무와 관계없이 항상 뽑아야 난수가 어긋나지 않음
     let scanned = false;
     if(G.pbForced && (G.pbForced === 'purple' || pool.includes(G.pbForced))){ k = G.pbForced; scanned = true; }   // 파악으로 예고된 패턴
     G.pbForced = null; last = k;
@@ -1299,7 +1313,7 @@ async function postBreak(){
     if(scanned){ G.wm *= 1.5; G.patInfo = '파악: ' + PB_NAME[k]; } else G.patInfo = '';   // 파악한 패턴은 경고 1.5배
     if(EXCL.includes(k) || EXCL.includes(prevK)) await waitClear();   // 충격파·자·책은 다른 패턴과 겹치지 않게
     prevK = k;
-    G.redCast = !G.pickups.length && grand() < 0.1;                 // 1/10 확률로 붉은 패턴 (피격 시 최대 체력의 25%)
+    G.redCast = !G.pickups.length && redRoll < 0.1;                 // 1/10 확률로 붉은 패턴 (피격 시 최대 체력의 25%)
     if(G.redCast){ flash(HOT, 0.6); G.redPulse = 0.8; sfx.redcast(); toast('* 붉은 기운이 감돈다...', HOT, 1.2); }
     if(k === 'cross'){ const hs = await gareugi(true, 0.5); cross = {hs, until: G.patCount + 1 + 3}; G.crossOn = true; }
     else {
@@ -1340,7 +1354,8 @@ function innerBounds(m){   // 아이템·회복 칸은 가장자리 가르기 �
   const b = G.box || {x0:A.x, y0:A.y, x1:A.x+A.w, y1:A.y+A.h};
   return {x0:b.x0+m, y0:b.y0+m, x1:b.x1-m, y1:b.y1-m};
 }
-function spawnPickup(kind){
+function spawnPickup(kind){ aux(() => spawnPickupAt(kind)); }
+function spawnPickupAt(kind){
   let x, y, n = 0;
   const ib = innerBounds(40);
   do{ x = ib.x0 + grand()*(ib.x1-ib.x0); y = ib.y0 + grand()*(ib.y1-ib.y0); } while(Math.hypot(x-G.p.x, y-G.p.y) < 110 && ++n < 20);
@@ -1396,7 +1411,7 @@ function touchPickup(pk){
   else if(pk.kind === 'scan'){    // 깨트리기 이후 파악: 다음 패턴 예고 + 경고 1.5배
     let pool = ['storm','bomb10','slash','purple','book','nansa','ruler','shock','pen','follow','force'];
     if(G.crossOn) pool = pool.filter(x => x !== 'ruler' && x !== 'shock'); else pool.push('cross');
-    const k = pick(pool); G.pbForced = k;
+    const k = aux(() => pick(pool)); G.pbForced = k;
     toast(`* 선생님을 파악했다. 다음은 「${PB_NAME[k]}」. (경고가 길어진다)`, CYAN, 3.2);
   }
   else if(pk.kind === 'item'){
@@ -1514,9 +1529,11 @@ function startRun(mode, opt={}){
   abortAll(); Rec.stop(); simSpeed = 1;
   if(!opt.multi && Multi.room) Multi.leave();
   G = newG('play'); G.mode = mode; clock = 0; tickN = 0;
-  G.seed = (opt.seed >>> 0) || ((Math.random()*4294967296) >>> 0); seedRng(G.seed);
+  G.seed = (opt.seed >>> 0) || ((Math.random()*4294967296) >>> 0); seedRng(G.seed); seedAux(mixSeed(G.seed, 0xA11CE));
   G.endless = !!opt.endless; G.ranked = !!opt.ranked; G.multi = !!opt.multi; G.replay = !!opt.replay;
   G.runId = opt.runId || null; G.expect = opt.expect || null;
+  G.godOn = opt.replay ? !!(opt.log && opt.log.god0) : godMode;   // 판 시작 시 무적 상태 (리플레이는 기록된 값)
+  G.god0 = G.godOn; G.godUsed = G.godOn;
   focused = true; audio(); cv.focus({preventScroll:true}); setButtons([]);
 }
 async function runClass(){
@@ -1572,6 +1589,7 @@ async function runEndless(opt){
 }
 async function startRanked(){
   if(!Net.me() || !Net.me().nickname){ toast('* 아래에서 닉네임을 먼저 정해 주세요.', AMBER, 2.4); netUI.nick.focus(); return; }
+  if(godMode){ runEndless({ranked:true, seed:(Math.random()*4294967296)>>>0, runId:null}); return; }   // 개발자 무적: 제출하지 않을 판이라 서버 세션 생략
   setButtons([], {hint:'시드를 받는 중...'});
   let s;
   try{ s = await Net.startRun('endless'); }
@@ -1598,13 +1616,14 @@ function endlessOver(won){
     setButtons([{label:'다시 보기', fn: () => watchReplay(lg)}, {label:'타이틀로', fn: toTitle}], {list:true}); focusFirst();
     return;
   }
-  const log = Rec.finish(Object.assign({seed:g.seed, mode:'endless'}, res));
+  const log = Rec.finish(Object.assign({seed:g.seed, mode:'endless', god0:!!g.god0}, res));
   G.lastLog = log;
   if(g.multi){ Multi.localDone(res, won); return; }
-  G.submit = {state:'sending'};
+  if(g.godUsed || !g.runId){ G.submit = {state:'skip'}; refreshBoard(); }   // 개발자 무적을 사용한 판은 서버에 제출하지 않음
+  else { G.submit = {state:'sending'};
   Net.submitRun(Object.assign({runId:g.runId, inputLog:log}, res))
     .then(r => { if(G.result === res){ G.submit = Object.assign({state:'ok'}, r); } refreshBoard(); })
-    .catch(e => { if(G.result === res) G.submit = {state:'err', msg:e.message}; });
+    .catch(e => { if(G.result === res) G.submit = {state:'err', msg:e.message}; }); }
   setButtons([{label:'다시 도전', fn: startRanked}, {label:'리플레이 보기', fn: () => watchReplay(log)}, {label:'타이틀로', fn: toTitle}], {list:true}); focusFirst();
 }
 function gameOver(){
@@ -1709,17 +1728,19 @@ function sampleLive(){
   if(drag && !b){ Inp.tx = Math.round(drag.tx); Inp.ty = Math.round(drag.ty); } else Inp.tx = Inp.ty = null;
 }
 function applyChoice(i){ const f = G.choiceFns && G.choiceFns[i]; if(f) f(); }
+function applyGod(v){ G.godOn = v; if(v) G.godUsed = true; }
 
 /* ---------- 입력 기록 / 재생 ----------
    runs: 같은 입력이 이어지는 구간을 [틱 수, 방향 비트] 또는 [틱 수, 비트, 드래그x, 드래그y]로 압축
    ev:   [틱 번호, 선택지 번호] — 아이템 선택처럼 버튼으로 하는 행동
    선택은 누른 즉시가 아니라 다음 틱 시작에 적용해서, 재생할 때와 같은 시점에 반영되게 함 */
 const Rec = {
-  on:false, playing:false, runs:[], ev:[], pend:null, log:null, ri:0, left:0, ei:0,
-  start(){ this.on = true; this.playing = false; this.runs = []; this.ev = []; this.pend = null; },
-  play(log){ this.on = false; this.playing = true; this.log = log; this.ri = 0; this.left = log.runs.length ? log.runs[0][0] : 0; this.ei = 0; this.pend = null; },
-  stop(){ this.on = false; this.playing = false; this.pend = null; },
+  on:false, playing:false, runs:[], ev:[], pend:null, pendGod:null, log:null, ri:0, left:0, ei:0,
+  start(){ this.on = true; this.playing = false; this.runs = []; this.ev = []; this.pend = null; this.pendGod = null; },
+  play(log){ this.on = false; this.playing = true; this.log = log; this.ri = 0; this.left = log.runs.length ? log.runs[0][0] : 0; this.ei = 0; this.pend = null; this.pendGod = null; },
+  stop(){ this.on = false; this.playing = false; this.pend = null; this.pendGod = null; },
   choose(i){ if(!this.playing) this.pend = i; },
+  setGod(v){ if(!this.playing) this.pendGod = !!v; },   // 개발자 무적 토글: 다음 틱 시작에 적용, ev에 'g1'/'g0'으로 기록
   beforeTick(){
     if(this.playing){
       const L = this.log, r = L.runs[this.ri];
@@ -1727,7 +1748,7 @@ const Rec = {
         Inp.bits = r[1]; Inp.tx = r.length > 2 ? r[2] : null; Inp.ty = r.length > 2 ? r[3] : null;
         if(--this.left <= 0){ this.ri++; const n = L.runs[this.ri]; this.left = n ? n[0] : 0; }
       } else { Inp.bits = 0; Inp.tx = Inp.ty = null; }
-      while(this.ei < L.ev.length && L.ev[this.ei][0] <= tickN){ applyChoice(L.ev[this.ei][1]); this.ei++; }
+      while(this.ei < L.ev.length && L.ev[this.ei][0] <= tickN){ const c = L.ev[this.ei][1]; if(c === 'g1' || c === 'g0') applyGod(c === 'g1'); else applyChoice(c); this.ei++; }
       return;
     }
     sampleLive();
@@ -1737,6 +1758,7 @@ const Rec = {
       else this.runs.push(tx === null ? [1, Inp.bits] : [1, Inp.bits, tx, Inp.ty]);
     }
     if(this.pend !== null){ const i = this.pend; this.pend = null; if(this.on) this.ev.push([tickN, i]); applyChoice(i); }
+    if(this.pendGod !== null){ const v = this.pendGod; this.pendGod = null; if(this.on) this.ev.push([tickN, v ? 'g1' : 'g0']); applyGod(v); }
   },
   finish(meta){ this.on = false; return Object.assign({v:1, runs:this.runs, ev:this.ev}, meta); },
 };
@@ -1744,7 +1766,7 @@ const Rec = {
 document.getElementById('heroPlay').addEventListener('click', () => { focused = true; setTimeout(() => cv.focus({preventScroll:true}), 400); });
 document.getElementById('titleBtn').addEventListener('click', () => { toTitle(); focused = true; });
 const godBtn = document.getElementById('godBtn');
-godBtn.addEventListener('click', () => { godMode = !godMode; godBtn.textContent = godMode ? '무적 모드: 켜짐' : '무적 모드: 꺼짐'; godBtn.style.color = godMode ? '#7ef9ff' : ''; godBtn.style.borderColor = godMode ? '#7ef9ff' : ''; });
+godBtn.addEventListener('click', () => { godMode = !godMode; if(G.endless && !G.replay && G.scene === 'play') Rec.setGod(godMode); godBtn.textContent = godMode ? '무적 모드: 켜짐' : '무적 모드: 꺼짐'; godBtn.style.color = godMode ? '#7ef9ff' : ''; godBtn.style.borderColor = godMode ? '#7ef9ff' : ''; });
 const muteBtn = document.getElementById('muteBtn');
 muteBtn.addEventListener('click', () => { muted = !muted; muteBtn.textContent = muted ? '소리 꺼짐' : '소리 켜짐'; });
 const STARTS = {class: runClass, hard: runOffice, extreme: startExtremeCheckpoint, ex5: startExtreme5, broken: startBrokenCheckpoint};
@@ -2065,12 +2087,14 @@ function update(dt){
     if((G.poisonTick -= dt) <= 0){ G.poisonTick = 0.8; G.poison = Math.max(0, G.poison-0.5); if(!god() && !G.slowInv){ G.hp = Math.max(0, G.hp-1); dmgFx(1, PURPLE); } if(G.hp <= 0) gameOver(); }
   } else G.poisonTick = 0.8;
   if(G.broken && !G.shatter && !G.final && !G.breaking && !G.haz.some(h => h.red && !h.dead && !h.isEdge) && (G.pickT -= dt) <= 0){   // 붉은 패턴·깨트리기 중엔 행동 칸 안 나옴
-    G.pickT = rnd(12, 16);   // 행동 칸 빈도 줄임
+    G.pickT = aux(() => rnd(12, 16));   // 행동 칸 빈도 줄임
     // 골고루 나오게: 주머니에서 하나씩 꺼내는 방식 (공격·파악·아이템이 한 바퀴 돌기 전엔 같은 게 다시 안 나옴)
     if(!G.pickBag || !G.pickBag.length){
       G.pickBag = ['attack','scan','item'];
-      if(G.patCount < CFG.escapeAfter && grand() < 0.35) G.pickBag.push('flee');   // 가짜 '도망'은 가끔만
-      for(let i=G.pickBag.length-1;i>0;i--){ const j = grand()*(i+1)|0; [G.pickBag[i], G.pickBag[j]] = [G.pickBag[j], G.pickBag[i]]; }
+      aux(() => {
+        if(G.patCount < CFG.escapeAfter && grand() < 0.35) G.pickBag.push('flee');   // 가짜 '도망'은 가끔만
+        for(let i=G.pickBag.length-1;i>0;i--){ const j = grand()*(i+1)|0; [G.pickBag[i], G.pickBag[j]] = [G.pickBag[j], G.pickBag[i]]; }
+      });
       if(G.pickBag[G.pickBag.length-1] === G.lastPick) G.pickBag.unshift(G.pickBag.pop());
     }
     if(!G.pickups.some(p => p.kind === 'escape')){ const k = G.pickBag.pop(); G.lastPick = k; spawnPickup(k); }   // 진짜 '도망'이 떠 있을 땐 다른 칸 안 띄움
@@ -2312,6 +2336,7 @@ function drawEndlessOver(){
   } else if(G.submit){
     const S = G.submit;
     if(S.state === 'sending'){ msg = '기록 제출 중...'; }
+    else if(S.state === 'skip'){ msg = '개발자 무적 모드를 사용한 판이라 기록을 제출하지 않았습니다'; }
     else if(S.state === 'ok'){ msg = S.rank ? `기록 제출 완료 · 현재 ${S.rank}위` + (S.best ? ' · 개인 최고 기록!' : '') : '기록 제출 완료'; col = '#7dff9a'; }
     else { msg = '제출 실패: ' + S.msg; col = RED; }
   }
